@@ -1,0 +1,9 @@
+model_path: "output/02-merged"
+use_context_adapter: true
+num_warmup: 5
+eval_set: "openslr-librispeech-asr-clean"
+max_samples: 20
+random_sample: true
+seed: 42
+streaming: true
+max_new_tokens: 128

@@ -1,0 +1,16 @@
+model_path: "path/to/model"
+output_dir: "path/to/output"
+seed: 42
+use_context_adapter: true
+
+eval_sets:
+  - name: "librispeech-clean"
+  
+eval_dataset_args:
+  max_samples: 5
+
+noise:
+  musan_path: "path/to/musan"
+  musan_subset: "noise"
+  num_noise_files: 5
+  snr_levels: [10,5]

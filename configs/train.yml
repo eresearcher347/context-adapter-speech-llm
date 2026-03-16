@@ -1,0 +1,64 @@
+text_model: "meta-llama/Meta-Llama-3-8B-Instruct"
+audio_model: "openai/whisper-large-v3-turbo"
+
+loss_config:
+  loss_function: KL_Divergence
+  # combo_ce_weight: 0.9
+
+# text_model_lora_config:
+#   r: 8
+#   lora_alpha: 16
+#   lora_dropout: 0.1
+
+# audio_model_lora_config:
+#   r: 8
+
+train_sets:
+  - name: openslr-librispeech-asr-clean
+  - name: openslr-librispeech-asr-other
+train_dataset_args:
+  max_audio_duration_secs: 30
+  streaming: false
+val_sets:
+  - name: openslr-librispeech-asr-clean
+  - name: openslr-librispeech-asr-other
+val_dataset_args:
+  max_audio_duration_secs: 30
+  max_samples: 1000
+  streaming: false
+eval_sets:
+    - name: openslr-librispeech-asr-clean
+    - name: openslr-librispeech-asr-other 
+
+eval_dataset_args:
+  max_samples: -1
+  streaming: false
+
+num_workers: 1
+batch_size: 4       
+grad_accum_steps: 4
+lr: 1e-4
+lr_warmup_steps: 1000
+max_steps: 20000         
+val_steps: 2000
+save_steps: 0
+logging_steps: 50
+
+use_context_adapter: false
+context_adapter_num_slots: 256
+context_adapter_conv_dropout: 0.05
+context_adapter_attn_dropout: 0.10
+context_adapter_conv_kernel: 5
+
+output_dir: "./output/17r"
+exp_name: "A+I+T_KL_base"
+
+ignore_data_skip: false 
+resume_from_load_dir: false
+seed: 42
+full_determinism: true
+
+apply_custom_loss_during_eval: true
+
+bf16_training: true
+eval_batch_size: 8

@@ -1,0 +1,48 @@
+[tool.poetry]
+name = "context-adapter-speech-llm"
+version = "0.1.0"
+description = "Context Adapter Speech LLM - Adapted from fixieai Ultravox"
+authors = ["Ehsan Taati <ehsan.taati@gmail.com>"]
+readme = "README.md"
+packages = [
+    {include = "model"},
+    {include = "data"},
+    {include = "training"},
+    {include = "utils"}
+]
+
+[tool.poetry.dependencies]
+python = ">=3.10,<4.0"
+torch = ">=2.6"
+transformers = {version = ">=4.51.3", extras = ["torch"]}
+huggingface-hub = {version = ">=0.27.0", extras = ["hf_xet"]}
+peft = "~0.11.1"
+librosa = "~0.10.2.post1"
+soundfile = "^0.12.1"
+scipy = "^1.11.0"
+numpy = "^1.26.0"
+simple-parsing = "^0.1.0"
+nltk = "^3.8.1"
+truecase = "0.0.14"
+mosaicml-streaming = "~0.7.6"
+jinja2 = "^3.1.0"
+datasets = "^2.15.0"
+whisper-normalizer = "^0.1.12"
+wandb = "^0.23.1"
+tensorboard = "^2.15.0"
+evaluate = "^0.4.3"
+sentencepiece = "~0.2.0"
+jiwer = "~3.0.4"
+dataclasses-json = "~0.6.7"
+torchaudio = "^2.6"
+protobuf = "~4.25.3"
+sacrebleu = "^2.6.0"
+tqdm = "^4.67.1"
+rouge-score = "^0.1.2"
+
+[tool.poetry.group.dev.dependencies]
+ipykernel = "^7.1.0"
+
+[build-system]
+requires = ["poetry-core"]
+build-backend = "poetry.core.masonry.api"

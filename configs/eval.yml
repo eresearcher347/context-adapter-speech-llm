@@ -1,0 +1,13 @@
+model: /workspace/context-adapter-speech-llm/output/02_merged
+
+eval_sets:
+  - name: openslr-librispeech-asr-clean
+  - name: openslr-librispeech-asr-other
+eval_dataset_args:
+  max_samples: -1
+
+
+output_dir: /workspace/context-adapter-speech-llm/output/02_merged
+
+use_context_adapter: false
+
