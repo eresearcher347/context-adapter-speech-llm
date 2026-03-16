@@ -61,7 +61,7 @@ This code represents the reference implementation for our upcoming manuscript. I
 ```bibtex
 @article{context-adapter-speech2026,
     title={Context-Adapter Speech LLM: [Insert Full Title Here]},
-    author={[Ehsan Taati, Marcin Budka, Richard S Neville, James Canniffe]},
+    author={[eresearcher347]},
     journal={Manuscript under review},
     year={2026}
 }

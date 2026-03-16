@@ -2,7 +2,7 @@
 name = "context-adapter-speech-llm"
 version = "0.1.0"
 description = "Context Adapter Speech LLM - Adapted from fixieai Ultravox"
-authors = ["Ehsan Taati <ehsan.taati@gmail.com>"]
+authors = ["eresearcher347 <eresearcher347@gmail.com>"]
 readme = "README.md"
 packages = [
     {include = "model"},
