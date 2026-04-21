@@ -1,0 +1,355 @@
+import argparse
+import json
+import logging
+import os
+import random
+from pathlib import Path
+from typing import Literal, Optional, List, Dict, Any
+
+import pandas as pd
+from pydantic import BaseModel, Field
+import outlines
+from tqdm import tqdm
+
+
+# ==========================================
+# Schema Definitions
+# ==========================================
+
+class RawJudgeOutput(BaseModel):
+    winner: Literal["A", "B", "tie"] = Field(description="The winning candidate")
+    intent_preserved_A: Literal["yes", "partial", "no"] = Field(description="Intent preservation of candidate A")
+    intent_preserved_B: Literal["yes", "partial", "no"] = Field(description="Intent preservation of candidate B")
+    critical_error_A: bool = Field(description="Did A have a critical error?")
+    critical_error_B: bool = Field(description="Did B have a critical error?")
+    confidence: Literal["low", "medium", "high"] = Field(description="Confidence in the judgment")
+    reasoning: str = Field(description="Reasoning for the decision")
+
+
+# ==========================================
+# Prompts
+# ==========================================
+
+QA_PROMPT = """You are an impartial evaluator judging two candidate answers to a question.
+
+Criteria:
+- Semantic correctness
+- Alignment with the reference answer
+- Relevance to the question
+- Preservation of intent
+- Contradiction detection and critical omissions
+- Avoid penalizing short answers if they capture the full meaning.
+- Do NOT prefer an answer simply because it is longer.
+- Choose 'tie' if neither is clearly better or both are equally bad.
+- Do NOT be influenced by the order of Candidate A and Candidate B.
+
+Context (if any):
+{context}
+
+Question:
+{question}
+
+Reference Answer:
+{reference_text}
+
+Candidate A:
+{candidate_a}
+
+Candidate B:
+{candidate_b}
+
+Evaluate both candidates and output a JSON object following the schema."""
+
+ASR_PROMPT = """
+You are an expert impartial evaluator comparing two transcripts.
+
+Your task is to decide which candidate better preserves the meaning of the reference utterance.
+
+Decision rules (highest priority first):
+1. Prefer the candidate with correct intent.
+2. Strongly penalize wrong negation, wrong numbers, dates, names, locations, or entities.
+3. Penalize omissions that change meaning.
+4. Minor wording differences and paraphrases are acceptable.
+5. Grammar and style matter little unless they affect meaning.
+
+Important:
+- Choose A or B whenever one candidate is even slightly better overall.
+- Use 'tie' only when both candidates are genuinely equivalent in meaning quality or equally wrong.
+- Do not be influenced by candidate order.
+
+Reference:
+{reference_text}
+
+Candidate A:
+{candidate_a}
+
+Candidate B:
+{candidate_b}
+
+Return JSON following schema only.
+"""
+
+# ==========================================
+# Outlines Model Setup
+# ==========================================
+
+def setup_outlines_model(backend: str, model_name: str):
+    if backend == "openai":
+        import outlines.models as models
+        model = models.openai(model_name)
+    elif backend == "hf":
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+        import torch
+        
+        hf_model = AutoModelForCausalLM.from_pretrained(
+            model_name, 
+            device_map="auto",
+            dtype=torch.float16
+        )
+        tokenizer = AutoTokenizer.from_pretrained(model_name)
+        model = outlines.models.Transformers(hf_model, tokenizer)
+    else:
+        raise ValueError(f"Unknown backend: {backend}")
+    
+    from outlines.generator import Generator
+    generator = Generator(model, output_type=RawJudgeOutput)
+    return generator
+
+# ==========================================
+# Evaluation Logic
+# ==========================================
+
+def safely_get_column(row, col_name, default=""):
+    return row[col_name] if col_name in row and pd.notna(row[col_name]) else default
+
+def evaluate_pairwise(generator, row, task_mode: str, save_reasoning: bool):
+    reference = str(safely_get_column(row, "reference_text"))
+    baseline = str(safely_get_column(row, "baseline_prediction"))
+    adapter = str(safely_get_column(row, "adapter_prediction"))
+    question = str(safely_get_column(row, "question"))
+    context = str(safely_get_column(row, "context"))
+    
+    task_type = safely_get_column(row, "task_type", task_mode)
+    
+    if task_mode != "both" and task_type != task_mode:
+        return None
+        
+    if task_type == "qa":
+        template = QA_PROMPT
+        format_args = {"reference_text": reference, "question": question, "context": context}
+    elif task_type == "asr":
+        template = ASR_PROMPT
+        format_args = {"reference_text": reference, "context": context}
+    else:
+        raise ValueError(f"Invalid task_type {task_type}")
+
+    # Pass 1: A=baseline, B=adapter
+    prompt_pass1 = template.format(candidate_a=baseline, candidate_b=adapter, **format_args)
+    # Pass 2: A=adapter, B=baseline
+    prompt_pass2 = template.format(candidate_a=adapter, candidate_b=baseline, **format_args)
+    
+    try:
+        import traceback
+        res_pass1 = generator(prompt_pass1, max_new_tokens=2048)
+        res_pass2 = generator(prompt_pass2, max_new_tokens=2048)
+        
+        if not isinstance(res_pass1, RawJudgeOutput):
+            if isinstance(res_pass1, str):
+                res_pass1 = RawJudgeOutput.model_validate_json(res_pass1)
+            elif isinstance(res_pass1, dict):
+                res_pass1 = RawJudgeOutput.model_validate(res_pass1)
+
+        if not isinstance(res_pass2, RawJudgeOutput):
+            if isinstance(res_pass2, str):
+                res_pass2 = RawJudgeOutput.model_validate_json(res_pass2)
+            elif isinstance(res_pass2, dict):
+                res_pass2 = RawJudgeOutput.model_validate(res_pass2)
+                
+    except Exception as e:
+        import traceback
+        logging.error(f"Generation/Parsing failed for ID {safely_get_column(row, 'id')}: {e}")
+        logging.error(traceback.format_exc())
+        return None
+        
+    # Aggregate
+    raw_winner_pass1 = res_pass1.winner
+    raw_winner_pass2 = res_pass2.winner
+    
+    # Map back to baseline/adapter
+    p1_baseline_win = raw_winner_pass1 == "A"
+    p1_adapter_win = raw_winner_pass1 == "B"
+    
+    p2_adapter_win = raw_winner_pass2 == "A"
+    p2_baseline_win = raw_winner_pass2 == "B"
+    
+    adapter_consistent_win = p1_adapter_win and p2_adapter_win
+    baseline_consistent_win = p1_baseline_win and p2_baseline_win
+    
+    if adapter_consistent_win:
+        final_outcome = "adapter_win"
+    elif baseline_consistent_win:
+        final_outcome = "baseline_win"
+    else:
+        final_outcome = "tie"
+        
+    has_inconsistency = (p1_adapter_win and p2_baseline_win) or (p1_baseline_win and p2_adapter_win)
+    
+    outcome_dict = {
+        "id": safely_get_column(row, "id"),
+        "task_type": task_type,
+        "dataset": safely_get_column(row, "dataset"),
+        "raw_winner_pass1": raw_winner_pass1,
+        "raw_winner_pass2": raw_winner_pass2,
+        "final_outcome": final_outcome,
+        "adapter_consistent_win": adapter_consistent_win,
+        "baseline_consistent_win": baseline_consistent_win,
+        "has_inconsistency": has_inconsistency,
+        "wer_baseline": safely_get_column(row, "wer_baseline", None),
+        "wer_adapter": safely_get_column(row, "wer_adapter", None),
+        
+        # Additional fields
+        "baseline_intent_score": _map_intent(res_pass1.intent_preserved_A, res_pass2.intent_preserved_B),
+        "adapter_intent_score": _map_intent(res_pass1.intent_preserved_B, res_pass2.intent_preserved_A),
+        "baseline_critical_error": res_pass1.critical_error_A or res_pass2.critical_error_B,
+        "adapter_critical_error": res_pass1.critical_error_B or res_pass2.critical_error_A,
+    }
+    
+    if save_reasoning:
+        outcome_dict["reasoning_pass1"] = res_pass1.reasoning
+        outcome_dict["reasoning_pass2"] = res_pass2.reasoning
+        
+    return outcome_dict
+
+def _map_intent(pass1_score: str, pass2_score: str):
+    # Take the average of both passes
+    m = {"yes": 1.0, "partial": 0.5, "no": 0.0}
+    s1 = m.get(pass1_score, 0.0)
+    s2 = m.get(pass2_score, 0.0)
+    return (s1 + s2) / 2.0
+
+# ==========================================
+# Metrics Computation
+# ==========================================
+
+def compute_metrics(df: pd.DataFrame):
+    total = len(df)
+    if total == 0:
+        return {}
+        
+    adapter_wins = df["final_outcome"] == "adapter_win"
+    baseline_wins = df["final_outcome"] == "baseline_win"
+    ties = df["final_outcome"] == "tie"
+    
+    total_non_tie = adapter_wins.sum() + baseline_wins.sum()
+    
+    metrics = {
+        "count": total,
+        "adapter_win_rate": adapter_wins.sum() / total,
+        "baseline_win_rate": baseline_wins.sum() / total,
+        "tie_rate": ties.sum() / total,
+        
+        "adapter_win_rate_non_tie": adapter_wins.sum() / total_non_tie if total_non_tie > 0 else 0,
+        "baseline_win_rate_non_tie": baseline_wins.sum() / total_non_tie if total_non_tie > 0 else 0,
+        
+        "baseline_critical_error_rate": df["baseline_critical_error"].mean() if "baseline_critical_error" in df else 0,
+        "adapter_critical_error_rate": df["adapter_critical_error"].mean() if "adapter_critical_error" in df else 0,
+        "baseline_intent_score_mean": df["baseline_intent_score"].mean() if "baseline_intent_score" in df else 0,
+        "adapter_intent_score_mean": df["adapter_intent_score"].mean() if "adapter_intent_score" in df else 0,
+    }
+    return metrics
+
+def build_grouped_metrics(df: pd.DataFrame):
+    grouped_metrics = {}
+    
+    if "dataset" in df.columns:
+        grouped_metrics["by_dataset"] = {name: compute_metrics(group) for name, group in df.groupby("dataset")}
+    if "task_type" in df.columns:
+        grouped_metrics["by_task_type"] = {name: compute_metrics(group) for name, group in df.groupby("task_type")}
+        
+    if "wer_baseline" in df.columns and "wer_adapter" in df.columns:
+        # Avoid issues with missing WER (None)
+        bins = [-1, 0, 0.1, 0.25, 0.5, 999.0]
+        labels = ["0", "(0, 0.1]", "(0.1, 0.25]", "(0.25, 0.5]", ">0.5"]
+        df_copy = df.copy()
+        
+        valid_b_wer = pd.to_numeric(df_copy["wer_baseline"], errors='coerce')
+        if not valid_b_wer.isna().all():
+            df_copy["b_bin"] = pd.cut(valid_b_wer, bins=bins, labels=labels)
+            grouped_metrics["by_wer_baseline"] = {str(name): compute_metrics(group) for name, group in df_copy.groupby("b_bin")}
+            
+    return grouped_metrics
+
+# ==========================================
+# Main CLI
+# ==========================================
+
+def main():
+    parser = argparse.ArgumentParser(description="LLM-as-a-Judge Evaluation Script with Outlines + Pydantic")
+    parser.add_argument("--input_path", type=str, required=True, help="Input CSV/Parquet file")
+    parser.add_argument("--output_dir", type=str, required=True, help="Output directory")
+    parser.add_argument("--backend", type=str, choices=["openai", "hf"], required=True)
+    parser.add_argument("--judge_model_name", type=str, required=True)
+    parser.add_argument("--task_mode", type=str, choices=["asr", "qa", "both"], default="both")
+    parser.add_argument("--sample_size", type=int, default=None)
+    parser.add_argument("--stratify_by", type=str, default=None)
+    parser.add_argument("--seed", type=int, default=42, help="Random seed for sampling")
+    parser.add_argument("--filter_nonzero_wer", action="store_true")
+    parser.add_argument("--wer_column", type=str, default="wer_baseline")
+    parser.add_argument("--save_reasoning", action="store_true")
+
+    args = parser.parse_args()
+
+    # Data loading
+    if args.input_path.endswith('.csv'):
+         df = pd.read_csv(args.input_path)
+    elif args.input_path.endswith('.parquet'):
+         df = pd.read_parquet(args.input_path)
+    else:
+         raise ValueError("Unsupported file format. Use CSV or Parquet.")
+         
+    print(f"Loaded {len(df)} rows from {args.input_path}")
+    
+    if args.filter_nonzero_wer:
+        if args.wer_column in df.columns:
+            df = df[df[args.wer_column] > 0]
+            print(f"Filtered down to {len(df)} rows with non-zero WER")
+        else:
+            print(f"Warning: --wer_column {args.wer_column} not found, skipping filter.")
+            
+    if args.sample_size:
+        if args.stratify_by and args.stratify_by in df.columns:
+            df = df.groupby(args.stratify_by, group_keys=False).apply(lambda x: x.sample(min(len(x), args.sample_size), random_state=args.seed))
+        else:
+            df = df.sample(min(len(df), args.sample_size), random_state=args.seed)
+        print(f"Sampled {len(df)} rows.")
+        
+    print("Initializing model...")
+    generator = setup_outlines_model(args.backend, args.judge_model_name)
+    
+    print("Running evaluation...")
+    results = []
+    
+    for _, row in tqdm(df.iterrows(), total=len(df)):
+        outcome = evaluate_pairwise(generator, row, args.task_mode, args.save_reasoning)
+        if outcome:
+            results.append(outcome)
+            
+    out_df = pd.DataFrame(results)
+    
+    # Save raw outputs
+    os.makedirs(args.output_dir, exist_ok=True)
+    out_df.to_csv(os.path.join(args.output_dir, "raw_judgments.csv"), index=False)
+    
+    # Compute and save metrics
+    metrics = {
+        "overall": compute_metrics(out_df),
+        "stratified": build_grouped_metrics(out_df)
+    }
+    
+    with open(os.path.join(args.output_dir, "metrics.json"), "w") as f:
+        json.dump(metrics, f, indent=4)
+        
+    print(f"Saved results to {args.output_dir}")
+
+if __name__ == "__main__":
+    main()

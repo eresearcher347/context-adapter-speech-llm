@@ -70,3 +70,26 @@ This code represents the reference implementation for our upcoming manuscript. I
 
 ## License
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+
+
+# Run over OpenAI
+```
+poetry run python evaluation/llm_judge.py \
+    --input_path dummy_data.csv \
+    --output_dir output/llm_judge_openai \
+    --backend openai \
+    --judge_model_name "gpt-4o-mini" \
+    --task_mode both 
+```
+# Run a local filtered-evaluation
+```
+poetry run python evaluation/llm_judge.py \
+    --input_path dummy_data.csv \
+    --output_dir output/llm_judge_hf_filtered \
+    --backend hf \
+    --judge_model_name "Qwen/Qwen2.5-0.5B-Instruct" \
+    --task_mode asr \
+    --filter_nonzero_wer \
+    --save_reasoning
+```
+
