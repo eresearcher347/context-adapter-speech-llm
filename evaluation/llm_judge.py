@@ -184,10 +184,28 @@ def setup_outlines_model(backend: str, model_name: str):
 # Evaluation Logic
 # ==========================================
 
+def generate_with_retry(generator, prompt, max_retries=3):
+    import traceback
+    for attempt in range(max_retries):
+        try:
+            res = generator(prompt, max_new_tokens=2048)
+            if not isinstance(res, RawJudgeOutput):
+                if isinstance(res, str):
+                    res = RawJudgeOutput.model_validate_json(res)
+                elif isinstance(res, dict):
+                    res = RawJudgeOutput.model_validate(res)
+            return res
+        except Exception as e:
+            if attempt == max_retries - 1:
+                logging.error(f"Generation/Parsing failed after {max_retries} attempts: {e}")
+                logging.error(traceback.format_exc())
+                raise e
+            logging.warning(f"Generation failed on attempt {attempt+1}/{max_retries}: {e}. Retrying...")
+
 def safely_get_column(row, col_name, default=""):
     return row[col_name] if col_name in row and pd.notna(row[col_name]) else default
 
-def evaluate_pairwise(generator, row, task_mode: str, save_reasoning: bool):
+def evaluate_pairwise(generator, row, task_mode: str, save_reasoning: bool, max_retries: int = 3):
     reference = str(safely_get_column(row, "reference_text"))
     baseline = str(safely_get_column(row, "baseline_prediction"))
     adapter = str(safely_get_column(row, "adapter_prediction"))
@@ -214,26 +232,10 @@ def evaluate_pairwise(generator, row, task_mode: str, save_reasoning: bool):
     prompt_pass2 = template.format(candidate_a=adapter, candidate_b=baseline, **format_args)
     
     try:
-        import traceback
-        res_pass1 = generator(prompt_pass1, max_new_tokens=2048)
-        res_pass2 = generator(prompt_pass2, max_new_tokens=2048)
-        
-        if not isinstance(res_pass1, RawJudgeOutput):
-            if isinstance(res_pass1, str):
-                res_pass1 = RawJudgeOutput.model_validate_json(res_pass1)
-            elif isinstance(res_pass1, dict):
-                res_pass1 = RawJudgeOutput.model_validate(res_pass1)
-
-        if not isinstance(res_pass2, RawJudgeOutput):
-            if isinstance(res_pass2, str):
-                res_pass2 = RawJudgeOutput.model_validate_json(res_pass2)
-            elif isinstance(res_pass2, dict):
-                res_pass2 = RawJudgeOutput.model_validate(res_pass2)
-                
+        res_pass1 = generate_with_retry(generator, prompt_pass1, max_retries=max_retries)
+        res_pass2 = generate_with_retry(generator, prompt_pass2, max_retries=max_retries)
     except Exception as e:
-        import traceback
-        logging.error(f"Generation/Parsing failed for ID {safely_get_column(row, 'id')}: {e}")
-        logging.error(traceback.format_exc())
+        logging.error(f"Generation/Parsing failed for ID {safely_get_column(row, 'id')} after retries.")
         return None
         
     # Aggregate
@@ -474,6 +476,7 @@ def main():
     parser.add_argument("--filter_nonzero_wer", action="store_true")
     parser.add_argument("--wer_column", type=str, default="wer_baseline")
     parser.add_argument("--save_reasoning", action="store_true")
+    parser.add_argument("--max_retries", type=int, default=3, help="Maximum number of retries for generation failures.")
 
     args = parser.parse_args()
 
@@ -515,7 +518,7 @@ def main():
     results = []
     
     for _, row in tqdm(df.iterrows(), total=len(df)):
-        outcome = evaluate_pairwise(generator, row, args.task_mode, args.save_reasoning)
+        outcome = evaluate_pairwise(generator, row, args.task_mode, args.save_reasoning, args.max_retries)
         if outcome:
             results.append(outcome)
             
