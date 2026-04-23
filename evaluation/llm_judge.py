@@ -89,6 +89,71 @@ Candidate B:
 Return JSON following schema only.
 """
 
+# this prompt worked good for qwen in non zero wer
+ASR_PROMPT = """
+You are an expert impartial evaluator comparing two transcripts.
+
+Your task is to decide which candidate better preserves the meaning of the reference utterance.
+
+Decision rules (highest priority first):
+1. Prefer the candidate with correct intent.
+2. Strongly penalize wrong negation, numbers, dates, names, locations, or entities.
+   - If candidates differ on these, prefer the one closer to the reference.
+   - Do NOT return 'tie' unless both are equally incorrect.
+3. Penalize omissions that change meaning.
+4. Minor wording differences and paraphrases are acceptable.
+
+Important:
+- If one candidate is better on any high-priority factor, select it.
+- Use 'tie' only when both candidates are truly equivalent or equally wrong.
+- Do not be influenced by candidate order.
+
+Reference:
+{reference_text}
+
+Candidate A:
+{candidate_a}
+
+Candidate B:
+{candidate_b}
+
+Return JSON following schema only.
+"""
+
+# ASR_PROMPT = """
+# You are an expert impartial evaluator comparing two transcripts.
+
+# Your task is to decide which candidate better preserves the meaning and intended message of the reference utterance.
+
+# Focus on semantic correctness, not surface similarity. Two candidates may look very similar, but small differences in meaning-bearing details can still matter.
+
+# Decision rules (highest priority first):
+# 1. Prefer the candidate with correct intent and intended message.
+# 2. Strongly penalize wrong negation, numbers, dates, names, locations, or entities.
+#    - If candidates differ on these, prefer the one closer to the reference.
+#    - Do NOT return 'tie' unless both are equally correct or equally incorrect on these details.
+# 3. Penalize omissions or substitutions that change meaning.
+# 4. Minor wording differences and paraphrases are acceptable if meaning is preserved.
+# 5. Do not reward a candidate simply for matching the reference more closely in wording if meaning is not improved.
+
+# Important:
+# - Pay close attention to subtle meaning differences, especially when the two candidates are very similar on the surface.
+# - If one candidate is better on a high-priority semantic factor, select it.
+# - Use 'tie' only when both candidates are truly equivalent in meaning quality or equally wrong.
+# - Do not be influenced by candidate order.
+
+# Reference:
+# {reference_text}
+
+# Candidate A:
+# {candidate_a}
+
+# Candidate B:
+# {candidate_b}
+
+# Return JSON following schema only.
+# """
+
 # ==========================================
 # Outlines Model Setup
 # ==========================================
@@ -310,11 +375,15 @@ def main():
     print(f"Loaded {len(df)} rows from {args.input_path}")
     
     if args.filter_nonzero_wer:
-        if args.wer_column in df.columns:
-            df = df[df[args.wer_column] > 0]
-            print(f"Filtered down to {len(df)} rows with non-zero WER")
+        if "wer_baseline" in df.columns and "wer_adapter" in df.columns:
+            # Exclude rows where BOTH are exactly 0
+            df = df[~((df["wer_baseline"] == 0) & (df["wer_adapter"] == 0))]
+            print(f"Filtered down to {len(df)} rows where at least one WER is non-zero")
+        # elif args.wer_column in df.columns:
+        #     df = df[df[args.wer_column] > 0]
+        #     print(f"Filtered down to {len(df)} rows with non-zero WER on {args.wer_column}")
         else:
-            print(f"Warning: --wer_column {args.wer_column} not found, skipping filter.")
+            print("Warning: WER columns not found, skipping filter.")
             
     if args.sample_size:
         if args.stratify_by and args.stratify_by in df.columns:

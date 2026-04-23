@@ -83,13 +83,15 @@ poetry run python evaluation/llm_judge.py \
 ```
 # Run a local filtered-evaluation
 ```
-poetry run python evaluation/llm_judge.py \
-    --input_path dummy_data.csv \
-    --output_dir output/llm_judge_hf_filtered \
+CUDA_VISIBLE_DEVICES=1 poetry run python evaluation/llm_judge.py \
+    --input_path output/prepreocessed_data_for_judge_llm.csv \
+    --output_dir output/llm_judge_hf_filtered_5_nonzerower_nnewprompt_gemma-4-E4B-it \
     --backend hf \
-    --judge_model_name "Qwen/Qwen2.5-0.5B-Instruct" \
+    --judge_model_name "google/gemma-4-E4B-it" \
     --task_mode asr \
     --filter_nonzero_wer \
-    --save_reasoning
+    --save_reasoning \
+    --sample_size 5 \
+    --stratify_by dataset
 ```
 
