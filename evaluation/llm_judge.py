@@ -345,6 +345,118 @@ def build_grouped_metrics(df: pd.DataFrame):
     return grouped_metrics
 
 # ==========================================
+# Hierarchical Difficulty Sampling
+# ==========================================
+
+def hierarchical_difficulty_sampling(df: pd.DataFrame, quotas_str: str, seed: int, stratify_col: str = None):
+    # Parse quotas (e.g. "low:20,medium:20,high:10")
+    quotas = {}
+    for part in quotas_str.split(","):
+        k, v = part.split(":")
+        quotas[k.strip().lower()] = int(v.strip())
+        
+    required_cols = ["wer_baseline", "wer_adapter"]
+    if stratify_col:
+        required_cols.append(stratify_col)
+        
+    for col in required_cols:
+        if col not in df.columns:
+            print(f"Warning: Missing required column {col} for difficulty sampling. Returning full dataframe.")
+            return df
+
+    # Calculate avg_wer & delta_class
+    df = df.dropna(subset=required_cols).copy()
+    
+    if not stratify_col:
+        stratify_col = "_dummy_group"
+        df[stratify_col] = "all"
+        
+    df["avg_wer"] = (df["wer_baseline"] + df["wer_adapter"]) / 2.0
+    
+    def get_delta_class(row):
+        if row["wer_adapter"] < row["wer_baseline"]:
+            return "adapter_better"
+        elif row["wer_baseline"] < row["wer_adapter"]:
+            return "baseline_better"
+        else:
+            return "tie"
+    df["delta_class"] = df.apply(get_delta_class, axis=1)
+    
+    sampled_dfs = []
+    
+    for group_name, dataset_group in df.groupby(stratify_col):
+        dataset_group = dataset_group.copy()
+        if len(dataset_group) < 3:
+            sampled_dfs.append(dataset_group)
+            continue
+            
+        try:
+            # Use qcut to get percentiles, drop duplicates if bins collapse
+            # First, check how many unique values there are
+            unique_vals = dataset_group["avg_wer"].nunique()
+            if unique_vals >= 3:
+                dataset_group["difficulty_bin"] = pd.qcut(dataset_group["avg_wer"], q=3, labels=["low", "medium", "high"], duplicates='drop')
+            else:
+                dataset_group["difficulty_bin"] = "medium"
+        except Exception:
+            dataset_group["difficulty_bin"] = "medium"
+            
+        # Map remaining bins if any dropped (e.g. ['low', 'medium'] generated instead of 3)
+        if "difficulty_bin" in dataset_group and hasattr(dataset_group["difficulty_bin"], 'cat'):
+            cats = list(dataset_group["difficulty_bin"].cat.categories)
+            if len(cats) == 2:
+                # rename labels to low/high
+                dataset_group["difficulty_bin"] = dataset_group["difficulty_bin"].cat.rename_categories(["low", "high"])
+            elif len(cats) == 1:
+                dataset_group["difficulty_bin"] = dataset_group["difficulty_bin"].cat.rename_categories(["medium"])
+
+        for bin_label, total_quota in quotas.items():
+            bin_group = dataset_group[dataset_group["difficulty_bin"] == bin_label]
+            if len(bin_group) == 0:
+                continue
+                
+            if len(bin_group) <= total_quota:
+                sampled_dfs.append(bin_group)
+                continue
+                
+            # Perform diversity sampling inside the bin
+            avail = {
+                "adapter_better": bin_group[bin_group["delta_class"] == "adapter_better"],
+                "baseline_better": bin_group[bin_group["delta_class"] == "baseline_better"],
+                "tie": bin_group[bin_group["delta_class"] == "tie"]
+            }
+            
+            targets = {"adapter_better": total_quota // 3, "baseline_better": total_quota // 3, "tie": total_quota // 3}
+            remainder = total_quota % 3
+            for k in list(targets.keys())[:remainder]:
+                targets[k] += 1
+                
+            # Overflow deficit
+            deficit = 0
+            for k in targets.keys():
+                if len(avail[k]) < targets[k]:
+                    deficit += (targets[k] - len(avail[k]))
+                    targets[k] = len(avail[k])
+                    
+            while deficit > 0:
+                redistributed = False
+                for k in targets.keys():
+                    if deficit > 0 and len(avail[k]) > targets[k]:
+                        targets[k] += 1
+                        deficit -= 1
+                        redistributed = True
+                if not redistributed:
+                    break
+                    
+            for k in targets.keys():
+                if targets[k] > 0:
+                    sampled_dfs.append(avail[k].sample(n=targets[k], random_state=seed))
+
+    final_df = pd.concat(sampled_dfs).reset_index(drop=True)
+    # Remove temporary columns
+    return final_df.drop(columns=["avg_wer", "delta_class", "difficulty_bin", "_dummy_group"], errors="ignore")
+
+# ==========================================
 # Main CLI
 # ==========================================
 
@@ -356,6 +468,7 @@ def main():
     parser.add_argument("--judge_model_name", type=str, required=True)
     parser.add_argument("--task_mode", type=str, choices=["asr", "qa", "both"], default="both")
     parser.add_argument("--sample_size", type=int, default=None)
+    parser.add_argument("--hierarchical_quotas", type=str, default=None, help="Quotas for hierarchical sampling e.g. 'low:20,medium:20,high:10'")
     parser.add_argument("--stratify_by", type=str, default=None)
     parser.add_argument("--seed", type=int, default=42, help="Random seed for sampling")
     parser.add_argument("--filter_nonzero_wer", action="store_true")
@@ -385,7 +498,10 @@ def main():
         else:
             print("Warning: WER columns not found, skipping filter.")
             
-    if args.sample_size:
+    if args.hierarchical_quotas:
+        df = hierarchical_difficulty_sampling(df, quotas_str=args.hierarchical_quotas, seed=args.seed, stratify_col=args.stratify_by)
+        print(f"Hierarchical sampling applied. Sampled {len(df)} rows.")
+    elif args.sample_size:
         if args.stratify_by and args.stratify_by in df.columns:
             df = df.groupby(args.stratify_by, group_keys=False).apply(lambda x: x.sample(min(len(x), args.sample_size), random_state=args.seed))
         else:

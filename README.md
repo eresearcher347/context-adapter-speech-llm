@@ -91,7 +91,7 @@ CUDA_VISIBLE_DEVICES=1 poetry run python evaluation/llm_judge.py \
     --task_mode asr \
     --filter_nonzero_wer \
     --save_reasoning \
-    --sample_size 5 \
-    --stratify_by dataset
+    --hierarchical_quotas "low:20,medium:20,high:10" \
+    --stratify_by dataset 
 ```
 
