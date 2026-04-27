@@ -62,24 +62,64 @@ class RawJudgeOutput(BaseModel):
 # {candidate_b}
 
 # Evaluate both candidates and output a JSON object following the schema."""
-QA_PROMPT = """You are an impartial evaluator judging two candidate answers to a question.
+# QA_PROMPT = """You are an impartial evaluator judging two candidate answers to a question.
 
-Your goal is to determine which candidate better preserves the correct meaning and intent of the reference answer.
+# Your goal is to determine which candidate better preserves the correct meaning and intent of the reference answer.
 
-Focus on semantic correctness, not surface similarity. Two answers may look similar, but small differences in meaning, correctness, or completeness can be important.
+# Focus on semantic correctness, not surface similarity. Two answers may look similar, but small differences in meaning, correctness, or completeness can be important.
 
-Evaluation criteria (in priority order):
+# Evaluation criteria (in priority order):
+# 1. Semantic correctness and factual alignment with the reference answer.
+# 2. Correctness of key information (entities, facts, numbers, claims).
+# 3. Detection of contradictions, misleading statements, or critical omissions.
+# 4. Relevance to the question and preservation of intent.
+# 5. Minor wording differences are acceptable if meaning is preserved.
+# 6. Do not prefer an answer simply because it is longer, more fluent, or stylistically better.
+
+# Important:
+# - If one candidate is better on any high-priority factor, select it.
+# - Pay close attention to subtle differences, especially when the two answers appear similar.
+# - Use "tie" only when both candidates are truly equivalent in meaning quality or equally incorrect.
+# - Do not be influenced by the order of Candidate A and Candidate B.
+
+# Context (if any):
+# {context}
+
+# Question:
+# {question}
+
+# Reference Answer:
+# {reference_text}
+
+# Candidate A:
+# {candidate_a}
+
+# Candidate B:
+# {candidate_b}
+
+# Evaluate both candidates and output a JSON object following the schema."""
+
+QA_PROMPT = """You are an expert impartial evaluator judging two candidate answers to a question.
+
+Your goal is to determine which candidate better preserves the correct meaning, intent, and key information of the reference answer.
+
+Focus strictly on semantic correctness, not surface similarity. Two answers may appear similar, but small differences in meaning, factual accuracy, or completeness can be important.
+
+Evaluation criteria (in strict priority order):
 1. Semantic correctness and factual alignment with the reference answer.
 2. Correctness of key information (entities, facts, numbers, claims).
 3. Detection of contradictions, misleading statements, or critical omissions.
-4. Relevance to the question and preservation of intent.
-5. Minor wording differences are acceptable if meaning is preserved.
-6. Do not prefer an answer simply because it is longer, more fluent, or stylistically better.
+4. Completeness: whether essential information from the reference is present.
+5. Relevance to the question and preservation of intent.
+6. Minor wording differences, paraphrases, or stylistic variations are acceptable if meaning is preserved.
+7. Do NOT reward verbosity, fluency, or stylistic quality unless it improves semantic correctness.
 
-Important:
-- If one candidate is better on any high-priority factor, select it.
+Important decision rules:
+- If one candidate is better on any higher-priority factor and not worse on a more important one, select it.
 - Pay close attention to subtle differences, especially when the two answers appear similar.
-- Use "tie" only when both candidates are truly equivalent in meaning quality or equally incorrect.
+- Do NOT prefer a candidate solely because it is closer in wording to the reference.
+- Use "tie" only when both candidates are truly equivalent in semantic quality OR equally incorrect.
+- If one answer contains even a small factual error or omission that affects meaning, it should be penalized.
 - Do not be influenced by the order of Candidate A and Candidate B.
 
 Context (if any):
@@ -97,7 +137,8 @@ Candidate A:
 Candidate B:
 {candidate_b}
 
-Evaluate both candidates and output a JSON object following the schema."""
+Return a JSON object following the schema only.
+"""
 
 # ASR_PROMPT = """
 # You are an expert impartial evaluator comparing two transcripts.
@@ -305,20 +346,26 @@ def evaluate_pairwise(generator, row, task_mode: str, save_reasoning: bool, max_
     adapter = str(safely_get_column(row, "adapter_prediction"))
     question = str(safely_get_column(row, "question"))
     context = str(safely_get_column(row, "context"))
-    
+
     task_type = safely_get_column(row, "task_type", task_mode)
-    
-    if task_mode != "both" and task_type != task_mode:
+
+    # Skip rows that don't match the requested task mode
+    if task_type != task_mode:
         return None
-        
-    if task_type == "qa":
+
+    if task_type == "free-text_qa":
         template = QA_PROMPT
         format_args = {"reference_text": reference, "question": question, "context": context}
     elif task_type == "asr":
         template = ASR_PROMPT
         format_args = {"reference_text": reference, "context": context}
+    elif task_type == "multiple-choice_qa":
+        raise NotImplementedError(
+            "multiple-choice_qa evaluation is not yet implemented. "
+            "Filter your data to asr or free-text_qa before running."
+        )
     else:
-        raise ValueError(f"Invalid task_type {task_type}")
+        raise ValueError(f"Unknown task_type: {task_type!r}")
 
     # Pass 1: A=baseline, B=adapter
     prompt_pass1 = template.format(candidate_a=baseline, candidate_b=adapter, **format_args)
@@ -365,9 +412,12 @@ def evaluate_pairwise(generator, row, task_mode: str, save_reasoning: bool, max_
         "adapter_consistent_win": adapter_consistent_win,
         "baseline_consistent_win": baseline_consistent_win,
         "has_inconsistency": has_inconsistency,
+        # ASR metrics
         "wer_baseline": safely_get_column(row, "wer_baseline", None),
         "wer_adapter": safely_get_column(row, "wer_adapter", None),
-        
+        # Free-text QA metrics (None for ASR rows)
+        "rougeL_baseline": safely_get_column(row, "rougeL_baseline", None),
+        "rougeL_adapter": safely_get_column(row, "rougeL_adapter", None),
         # Additional fields
         "baseline_intent_score": _map_intent(res_pass1.intent_preserved_A, res_pass2.intent_preserved_B),
         "adapter_intent_score": _map_intent(res_pass1.intent_preserved_B, res_pass2.intent_preserved_A),
@@ -421,23 +471,39 @@ def compute_metrics(df: pd.DataFrame):
 
 def build_grouped_metrics(df: pd.DataFrame):
     grouped_metrics = {}
-    
+
     if "dataset" in df.columns:
         grouped_metrics["by_dataset"] = {name: compute_metrics(group) for name, group in df.groupby("dataset")}
     if "task_type" in df.columns:
         grouped_metrics["by_task_type"] = {name: compute_metrics(group) for name, group in df.groupby("task_type")}
-        
+
+    # ASR: group by WER bins
     if "wer_baseline" in df.columns and "wer_adapter" in df.columns:
-        # Avoid issues with missing WER (None)
         bins = [-1, 0, 0.1, 0.25, 0.5, 999.0]
         labels = ["0", "(0, 0.1]", "(0.1, 0.25]", "(0.25, 0.5]", ">0.5"]
         df_copy = df.copy()
-        
         valid_b_wer = pd.to_numeric(df_copy["wer_baseline"], errors='coerce')
         if not valid_b_wer.isna().all():
             df_copy["b_bin"] = pd.cut(valid_b_wer, bins=bins, labels=labels)
             grouped_metrics["by_wer_baseline"] = {str(name): compute_metrics(group) for name, group in df_copy.groupby("b_bin")}
-            
+
+    # Free-text QA: group by avg rougeL bins
+    rouge_cols = ["rougeL_baseline", "rougeL_adapter"]
+    if all(c in df.columns for c in rouge_cols):
+        df_qa = df[df["task_type"] == "free-text_qa"].copy()
+        if len(df_qa) > 0:
+            avg_rouge = pd.to_numeric(df_qa["rougeL_baseline"], errors="coerce").add(
+                pd.to_numeric(df_qa["rougeL_adapter"], errors="coerce")
+            ) / 2
+            if not avg_rouge.isna().all():
+                bins_r = [0.0, 0.33, 0.66, 1.01]
+                labels_r = ["low_rouge", "medium_rouge", "high_rouge"]
+                df_qa["rouge_bin"] = pd.cut(avg_rouge, bins=bins_r, labels=labels_r)
+                grouped_metrics["by_rouge_bin"] = {
+                    str(name): compute_metrics(group)
+                    for name, group in df_qa.groupby("rouge_bin")
+                }
+
     return grouped_metrics
 
 # ==========================================
@@ -552,6 +618,139 @@ def hierarchical_difficulty_sampling(df: pd.DataFrame, quotas_str: str, seed: in
     # Remove temporary columns
     return final_df.drop(columns=["avg_wer", "delta_class", "difficulty_bin", "_dummy_group"], errors="ignore")
 
+
+# ==========================================
+# Hierarchical ROUGE Sampling (Free-text QA)
+# ==========================================
+
+def hierarchical_rouge_sampling(
+    df: pd.DataFrame,
+    quotas_str: str,
+    seed: int,
+    rouge_col: str = "rougeL",
+    stratify_col: str = "dataset",
+) -> pd.DataFrame:
+    """ROUGE-L based hierarchical difficulty sampling for free-text_qa rows.
+
+    Difficulty is defined as (1 - avg_rougeL), consistent with WER-based sampling
+    where higher values always mean harder examples.
+
+    Within each difficulty bin, equal-ROUGE rows (delta_class='equal_rouge') are
+    prioritised before filling remaining quota from adapter_better / baseline_better.
+    """
+    # Parse quotas e.g. "low:25,medium:25,high:15"
+    quotas = {}
+    for part in quotas_str.split(","):
+        k, v = part.strip().split(":")
+        quotas[k.strip().lower()] = int(v.strip())
+
+    baseline_col = f"{rouge_col}_baseline"
+    adapter_col  = f"{rouge_col}_adapter"
+    required_cols = [baseline_col, adapter_col, "baseline_prediction", "adapter_prediction", "id"]
+
+    for col in required_cols:
+        if col not in df.columns:
+            print(f"Warning: Missing required column '{col}' for ROUGE sampling. Returning full dataframe.")
+            return df
+
+    # Data integrity: drop rows with missing ROUGE scores or missing predictions
+    before = len(df)
+    df = df.dropna(subset=[baseline_col, adapter_col]).copy()
+    df = df[df["baseline_prediction"].notna() & (df["baseline_prediction"].astype(str).str.strip() != "")]
+    df = df[df["adapter_prediction"].notna()  & (df["adapter_prediction"].astype(str).str.strip()  != "")]
+    # Deduplicate by id (alignment guarantee)
+    df = df.drop_duplicates(subset="id").copy()
+    dropped = before - len(df)
+    if dropped > 0:
+        print(f"ROUGE sampling: dropped {dropped} rows (missing scores/predictions or duplicate ids). {len(df)} rows remain.")
+
+    # Compute difficulty (higher = harder, same direction as avg_wer)
+    df["avg_rouge"] = (df[baseline_col] + df[adapter_col]) / 2.0
+    df["difficulty"] = 1.0 - df["avg_rouge"]
+
+    def _delta_class(row):
+        a, b = row[adapter_col], row[baseline_col]
+        if a > b:
+            return "adapter_better"
+        elif b > a:
+            return "baseline_better"
+        else:
+            return "equal_rouge"
+    df["delta_class"] = df.apply(_delta_class, axis=1)
+
+    if stratify_col not in df.columns:
+        stratify_col = "_dummy_group"
+        df[stratify_col] = "all"
+
+    sampled_dfs = []
+
+    for group_name, dataset_group in df.groupby(stratify_col):
+        dataset_group = dataset_group.copy()
+        if len(dataset_group) < 3:
+            sampled_dfs.append(dataset_group)
+            continue
+
+        # Bin by difficulty using dataset-specific quantiles
+        try:
+            unique_vals = dataset_group["difficulty"].nunique()
+            if unique_vals >= 3:
+                dataset_group["difficulty_bin"] = pd.qcut(
+                    dataset_group["difficulty"], q=3,
+                    labels=["low", "medium", "high"],
+                    duplicates="drop"
+                )
+            else:
+                dataset_group["difficulty_bin"] = "medium"
+        except Exception:
+            dataset_group["difficulty_bin"] = "medium"
+
+        # Handle degenerate bin counts (same logic as WER sampler)
+        if hasattr(dataset_group["difficulty_bin"], "cat"):
+            cats = list(dataset_group["difficulty_bin"].cat.categories)
+            if len(cats) == 2:
+                dataset_group["difficulty_bin"] = dataset_group["difficulty_bin"].cat.rename_categories(["low", "high"])
+            elif len(cats) == 1:
+                dataset_group["difficulty_bin"] = dataset_group["difficulty_bin"].cat.rename_categories(["medium"])
+
+        for bin_label, total_quota in quotas.items():
+            bin_group = dataset_group[dataset_group["difficulty_bin"] == bin_label]
+            if len(bin_group) == 0:
+                continue
+
+            if len(bin_group) <= total_quota:
+                sampled_dfs.append(bin_group)
+                continue
+
+            # Separate into delta-class buckets
+            eq   = bin_group[bin_group["delta_class"] == "equal_rouge"]
+            ab   = bin_group[bin_group["delta_class"] == "adapter_better"]
+            bb   = bin_group[bin_group["delta_class"] == "baseline_better"]
+
+            # 1. Prioritise equal_rouge rows first
+            n_eq = min(len(eq), total_quota)
+            remaining = total_quota - n_eq
+
+            # 2. Split remaining quota evenly between adapter_better / baseline_better
+            n_ab = min(len(ab), remaining // 2 + remaining % 2)
+            n_bb = min(len(bb), remaining - n_ab)
+            # Redistribute deficit if one bucket is exhausted
+            deficit = (remaining // 2 + remaining % 2 - n_ab) + (remaining - n_ab - n_bb)
+            n_bb = min(len(bb), n_bb + deficit)
+
+            if n_eq > 0:
+                sampled_dfs.append(eq.sample(n=n_eq, random_state=seed))
+            if n_ab > 0:
+                sampled_dfs.append(ab.sample(n=n_ab, random_state=seed))
+            if n_bb > 0:
+                sampled_dfs.append(bb.sample(n=n_bb, random_state=seed))
+
+        print(f"  [{group_name}] bin counts after sampling: "
+              + ", ".join(f"{b}={quotas.get(b,'?')}" for b in quotas))
+
+    final_df = pd.concat(sampled_dfs).reset_index(drop=True)
+    drop_cols = ["avg_rouge", "difficulty", "difficulty_bin", "delta_class", "_dummy_group"]
+    return final_df.drop(columns=drop_cols, errors="ignore")
+
 # ==========================================
 # Main CLI
 # ==========================================
@@ -562,9 +761,21 @@ def main():
     parser.add_argument("--output_dir", type=str, required=True, help="Output directory")
     parser.add_argument("--backend", type=str, choices=["openai", "hf"], required=True)
     parser.add_argument("--judge_model_name", type=str, required=True)
-    parser.add_argument("--task_mode", type=str, choices=["asr", "qa", "both"], default="both")
+    parser.add_argument(
+        "--task_mode", type=str,
+        choices=["asr", "free-text_qa"],
+        required=True,
+        help="Which task type to evaluate. Must match task_type column in the input data. "
+             "(multiple-choice_qa is not yet supported)"
+    )
     parser.add_argument("--sample_size", type=int, default=None)
-    parser.add_argument("--hierarchical_quotas", type=str, default=None, help="Quotas for hierarchical sampling e.g. 'low:20,medium:20,high:10'")
+    parser.add_argument("--hierarchical_quotas", type=str, default=None,
+                        help="WER-based hierarchical sampling quotas for ASR e.g. 'low:20,medium:20,high:10'")
+    parser.add_argument("--rouge_quotas", type=str, default=None,
+                        help="ROUGE-based hierarchical sampling quotas for free-text_qa e.g. 'low:25,medium:25,high:15'")
+    parser.add_argument("--rouge_col", type=str, default="rougeL",
+                        choices=["rouge1", "rouge2", "rougeL", "rougeLsum"],
+                        help="Which ROUGE variant to use for difficulty binning (default: rougeL)")
     parser.add_argument("--stratify_by", type=str, default=None)
     parser.add_argument("--seed", type=int, default=42, help="Random seed for sampling")
     parser.add_argument("--filter_nonzero_wer", action="store_true")
@@ -583,21 +794,39 @@ def main():
          raise ValueError("Unsupported file format. Use CSV or Parquet.")
          
     print(f"Loaded {len(df)} rows from {args.input_path}")
-    
-    if args.filter_nonzero_wer:
+
+    # Filter to the requested task type early so sampling is applied only to relevant rows
+    df_task = df[df["task_type"] == args.task_mode].copy()
+    df_other = df[df["task_type"] != args.task_mode].copy()
+    print(f"Task rows ({args.task_mode}): {len(df_task)} | Excluded rows: {len(df_other)}")
+    df = df_task
+
+    if args.filter_nonzero_wer and args.task_mode == "asr":
         if "wer_baseline" in df.columns and "wer_adapter" in df.columns:
-            # Exclude rows where BOTH are exactly 0
             df = df[~((df["wer_baseline"] == 0) & (df["wer_adapter"] == 0))]
             print(f"Filtered down to {len(df)} rows where at least one WER is non-zero")
-        # elif args.wer_column in df.columns:
-        #     df = df[df[args.wer_column] > 0]
-        #     print(f"Filtered down to {len(df)} rows with non-zero WER on {args.wer_column}")
         else:
             print("Warning: WER columns not found, skipping filter.")
-            
-    if args.hierarchical_quotas:
+
+    # For free-text_qa: accept --rouge_quotas (preferred) or --hierarchical_quotas (fallback)
+    qa_quotas = args.rouge_quotas
+    if not qa_quotas and args.hierarchical_quotas and args.task_mode == "free-text_qa":
+        print("Warning: --hierarchical_quotas was provided for free-text_qa. "
+              "Treating it as --rouge_quotas. Prefer --rouge_quotas for clarity.")
+        qa_quotas = args.hierarchical_quotas
+
+    if qa_quotas and args.task_mode == "free-text_qa":
+        df = hierarchical_rouge_sampling(
+            df,
+            quotas_str=qa_quotas,
+            seed=args.seed,
+            rouge_col=args.rouge_col,
+            stratify_col="dataset",
+        )
+        print(f"ROUGE hierarchical sampling applied. Sampled {len(df)} rows.")
+    elif args.hierarchical_quotas and args.task_mode == "asr":
         df = hierarchical_difficulty_sampling(df, quotas_str=args.hierarchical_quotas, seed=args.seed, stratify_col=args.stratify_by)
-        print(f"Hierarchical sampling applied. Sampled {len(df)} rows.")
+        print(f"WER hierarchical sampling applied. Sampled {len(df)} rows.")
     elif args.sample_size:
         if args.stratify_by and args.stratify_by in df.columns:
             df = df.groupby(args.stratify_by, group_keys=False).apply(lambda x: x.sample(min(len(x), args.sample_size), random_state=args.seed))
