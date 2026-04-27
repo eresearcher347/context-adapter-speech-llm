@@ -230,21 +230,35 @@ Return JSON following schema only.
 # Outlines Model Setup
 # ==========================================
 
-def setup_outlines_model(backend: str, model_name: str):
+class _GeneratorWrapper:
+    """Thin wrapper that pairs an outlines Generator with its backend name,
+    so callers can pass the correct token-limit kwarg."""
+    def __init__(self, generator, backend: str):
+        self._generator = generator
+        self.backend = backend
+
+    def __call__(self, prompt, **kwargs):
+        return self._generator(prompt, **kwargs)
+
+
+def setup_outlines_model(backend: str, model_name: str) -> _GeneratorWrapper:
     if backend == "openai":
+        import openai as openai_lib
         import outlines.models as models
         api_key = os.environ.get("OPENAI_API_KEY")
         if not api_key:
             raise EnvironmentError(
                 "OPENAI_API_KEY is not set. Add it to your .env file or export it before running."
             )
-        model = models.openai(model_name, api_key=api_key)
+        # outlines 1.x: pass a real openai.OpenAI client via from_openai()
+        client = openai_lib.OpenAI(api_key=api_key)
+        model = models.from_openai(client, model_name)
     elif backend == "hf":
         from transformers import AutoModelForCausalLM, AutoTokenizer
         import torch
-        
+
         hf_model = AutoModelForCausalLM.from_pretrained(
-            model_name, 
+            model_name,
             device_map="auto",
             dtype=torch.float16
         )
@@ -252,20 +266,23 @@ def setup_outlines_model(backend: str, model_name: str):
         model = outlines.models.Transformers(hf_model, tokenizer)
     else:
         raise ValueError(f"Unknown backend: {backend}")
-    
+
     from outlines.generator import Generator
     generator = Generator(model, output_type=RawJudgeOutput)
-    return generator
+    return _GeneratorWrapper(generator, backend)
 
 # ==========================================
 # Evaluation Logic
 # ==========================================
 
-def generate_with_retry(generator, prompt, max_retries=3):
+def generate_with_retry(generator: _GeneratorWrapper, prompt, max_retries=3):
     import traceback
+    # Newer OpenAI models (o1, o3, o4-mini, gpt-4.1+) require max_completion_tokens
+    # instead of the deprecated max_tokens. HF/transformers uses max_new_tokens.
+    token_kwarg = "max_completion_tokens" if generator.backend == "openai" else "max_new_tokens"
     for attempt in range(max_retries):
         try:
-            res = generator(prompt, max_new_tokens=2048)
+            res = generator(prompt, **{token_kwarg: 2048})
             if not isinstance(res, RawJudgeOutput):
                 if isinstance(res, str):
                     res = RawJudgeOutput.model_validate_json(res)
