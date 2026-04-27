@@ -43,6 +43,7 @@ pandas = "^2"
 outlines = "^1.2.12"
 pydantic = "^2.13.3"
 openai = "^2.32.0"
+python-dotenv = "^1.2.2"
 
 [tool.poetry.group.dev.dependencies]
 ipykernel = "^7.1.0"

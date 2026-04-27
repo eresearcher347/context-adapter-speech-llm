@@ -6,6 +6,9 @@ import random
 from pathlib import Path
 from typing import Literal, Optional, List, Dict, Any
 
+from dotenv import load_dotenv
+load_dotenv()  # loads OPENAI_API_KEY (and others) from .env if present
+
 import pandas as pd
 from pydantic import BaseModel, Field
 import outlines
@@ -230,7 +233,12 @@ Return JSON following schema only.
 def setup_outlines_model(backend: str, model_name: str):
     if backend == "openai":
         import outlines.models as models
-        model = models.openai(model_name)
+        api_key = os.environ.get("OPENAI_API_KEY")
+        if not api_key:
+            raise EnvironmentError(
+                "OPENAI_API_KEY is not set. Add it to your .env file or export it before running."
+            )
+        model = models.openai(model_name, api_key=api_key)
     elif backend == "hf":
         from transformers import AutoModelForCausalLM, AutoTokenizer
         import torch
