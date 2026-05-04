@@ -1,6 +1,6 @@
 # Context-Adapter Speech LLM
 
-This repository contains the official implementation of the Context-Adapter Speech LLM, a framework designed to fuse text prompt embeddings natively with audio encoder features for speech language modeling. 
+This repository contains the official implementation of the Context-Adapter Speech LLM, a framework designed to fuse text prompt embeddings natively with audio encoder features for speech language modeling. The manuscript is currently under review.
 
 ## Method Description
 
