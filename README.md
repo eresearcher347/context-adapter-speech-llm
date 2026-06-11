@@ -70,3 +70,28 @@ This code represents the reference implementation for our upcoming manuscript. I
 
 ## License
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+
+
+# Run over OpenAI
+```
+poetry run python evaluation/llm_judge.py \
+    --input_path dummy_data.csv \
+    --output_dir output/llm_judge_openai \
+    --backend openai \
+    --judge_model_name "gpt-4o-mini" \
+    --task_mode both 
+```
+# Run a local filtered-evaluation
+```
+CUDA_VISIBLE_DEVICES=1 poetry run python evaluation/llm_judge.py \
+    --input_path output/prepreocessed_data_for_judge_llm.csv \
+    --output_dir output/llm_judge_hf_filtered_5_nonzerower_nnewprompt_gemma-4-E4B-it \
+    --backend hf \
+    --judge_model_name "google/gemma-4-E4B-it" \
+    --task_mode asr \
+    --filter_nonzero_wer \
+    --save_reasoning \
+    --hierarchical_quotas "low:20,medium:20,high:10" \
+    --stratify_by dataset 
+```
+
